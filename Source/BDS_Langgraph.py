@@ -244,7 +244,7 @@ class ModelManager:
             if self.executor:
                 try:
                     # Shutdown with timeout to prevent deadlock
-                    self.executor.shutdown(wait=True, timeout=30)
+                    self.executor.shutdown(wait=True)
                     logger.info("✅ ThreadPoolExecutor shutdown complete")
                 except Exception as e:
                     logger.error(f"⚠️ ThreadPoolExecutor shutdown error: {e}")
@@ -358,19 +358,20 @@ def validate_query(query: str) -> str:
 # STATE DEFINITION
 # ========================
 class GraphState(TypedDict):
-    """State quản lý trong LangGraph"""
     original_query: str
     normalized_query: str
     optimized_query: str
     query_action: Literal["casual", "filter", "rag", "hybrid"]
-    point_id: str | None
-    law_title: str | None
+    article_no: Optional[int]
+    clause_no: Optional[int]
+    point_letter: Optional[str]
+    law_title: Optional[str]
     rag_docs: list[dict]
     filter_docs: list[dict]
     final_docs: list[dict]
     answer: str
     error: str | None
-    debug_info: dict  # NEW: Debug information
+    debug_info: dict
 
 # ========================
 # TOOLS WITH RETRY
@@ -400,31 +401,43 @@ def retry_on_failure(max_retries=2, delay=1):
     return decorator
 
 @retry_on_failure(max_retries=2)
-def filter_search(point_id: str = None, law_title: str = None, limit: int = 10) -> list[dict]:
-    """Tool: Filter search with retry"""
+def filter_search(article_no: Optional[int] = None, clause_no: Optional[int] = None, point_letter: Optional[str] = None, law_title: Optional[str] = None, limit: int = 10) -> list[dict]:
     try:
         model_manager.init_models()
         
         start_time = time.time()
-        logger.info(f"🔍 [FILTER] point_id={point_id}, law_title={law_title}")
+        logger.info(f"🔍 [FILTER] article_no={article_no}, clause_no={clause_no}, point_letter={point_letter}, law_title={law_title}")
         
-        must_conditions = []
+        def build_filter(inc_clause=True, inc_point=True):
+            must_conditions = []
+            
+            if law_title:
+                must_conditions.append(
+                    FieldCondition(key="metadata.law_title", match=MatchValue(value=law_title.upper().replace(" ", "")))
+                )
+            
+            if article_no is not None:
+                must_conditions.append(
+                    FieldCondition(key="metadata.article_no", match=MatchValue(value=article_no))
+                )
+            
+            if inc_clause and clause_no is not None:
+                must_conditions.append(
+                    FieldCondition(key="metadata.clause_no", match=MatchValue(value=clause_no))
+                )
+            
+            if inc_point and point_letter:
+                must_conditions.append(
+                    FieldCondition(key="metadata.point_letter", match=MatchValue(value=point_letter.lower()))
+                )
+            
+            return Filter(must=must_conditions) if must_conditions else None
         
-        if point_id:
-            must_conditions.append(
-                FieldCondition(key="metadata.point_id", match=MatchValue(value=point_id))
-            )
-        
-        if law_title:
-            must_conditions.append(
-                FieldCondition(key="metadata.law_title", match=MatchValue(value=law_title))
-            )
-        
-        if not must_conditions:
+        # Full filter
+        filter_obj = build_filter(inc_clause=True, inc_point=True)
+        if not filter_obj:
             logger.warning("⚠️  No filter conditions provided")
-            return []  # This is expected behavior, not an error
-        
-        filter_obj = Filter(must=must_conditions)
+            return []
         
         scroll_result, _ = model_manager.qdrant_client.scroll(
             collection_name=config.COLLECTION_NAME,
@@ -448,6 +461,33 @@ def filter_search(point_id: str = None, law_title: str = None, limit: int = 10) 
                 "score": 1.0,
                 "source": "filter"
             })
+        
+        # If no results and specific clause/point, fallback to broader search
+        if not docs and (clause_no is not None or point_letter):
+            logger.info("⚠️  [FILTER] No exact match, falling back to article level")
+            filter_obj = build_filter(inc_clause=False, inc_point=False)
+            if filter_obj:
+                scroll_result, _ = model_manager.qdrant_client.scroll(
+                    collection_name=config.COLLECTION_NAME,
+                    scroll_filter=filter_obj,
+                    limit=limit,
+                    with_payload=True
+                )
+                
+                for point in scroll_result:
+                    payload = point.payload or {}
+                    meta = payload.get("metadata", {})
+                    docs.append({
+                        "id": point.id,
+                        "point_id": meta.get("point_id", ""),
+                        "law_title": meta.get("law_title", ""),
+                        "chapter": meta.get("chapter", ""),
+                        "article_no": meta.get("article_no", ""),
+                        "article_title": meta.get("article_title", ""),
+                        "content": payload.get("content", ""),
+                        "score": 0.8,  # Lower score for fallback
+                        "source": "filter_fallback"
+                    })
         
         elapsed = time.time() - start_time
         logger.info(f"✅ [FILTER] Found {len(docs)} docs in {elapsed:.3f}s")
@@ -562,21 +602,31 @@ def normalize_and_route_node(state: GraphState) -> GraphState:
             ("system", """Phân tích câu hỏi pháp lý và trả về JSON.
 
 ACTION:
-- casual: Chào hỏi, cảm ơn
-- filter: CÓ thông tin cụ thể (Điều X, Khoản Y)
-- rag: Câu hỏi tổng quát
-- hybrid: VỪA cụ thể VỪA cần tìm rộng
+- casual: Chào hỏi, cảm ơn, trò chuyện không liên quan đến pháp lý
+- filter: Chỉ khi câu hỏi yêu cầu trích dẫn hoặc mô tả trực tiếp nội dung của một điều khoản cụ thể (Điều X, Khoản Y, Điểm Z) mà không cần áp dụng hay phân tích thêm
+- rag: Câu hỏi tổng quát, yêu cầu giải thích, áp dụng thực tế, nhận định, hoặc tìm kiếm điều luật mà không chỉ định số cụ thể
+- hybrid: Câu hỏi đề cập điều khoản cụ thể nhưng cần tìm kiếm rộng hơn để giải thích, áp dụng, hoặc liên kết với các điều khác
 
-POINT_ID FORMAT: "dieu_X" hoặc "dieu_X_khoan_Y" hoặc "dieu_X_khoan_Y_diem_Z"
-LAW_TITLE FORMAT: Tên luật in hoa, ví dụ "LUẬT ĐẤT ĐAI", "LUẬT KINH DOANH BẤT ĐỘNG SẢN"
+Chọn 'rag' nếu câu hỏi hỏi về 'điều luật nào' hoặc tương tự mà không chỉ định số.
+Chọn 'rag' nếu đề cập điều khoản nhưng là để áp dụng, nhận định, vận dụng thực tế.
+Chỉ chọn 'filter' nếu câu hỏi thuần túy là trích dẫn hoặc hỏi nội dung chính xác của điều khoản cụ thể.
 
-VÍ DỤ:
-- "Điều 9 Khoản 4 Luật Đất đai" → point_id: "dieu_9_khoan_4", law_title: "LUẬT ĐẤT ĐAI"
-- "Điều 41 Luật Đất đai" → point_id: "dieu_41", law_title: "LUẬT ĐẤT ĐAI"
-- "Khoản 2 Điều 10 Luật Kinh doanh Bất động sản" → point_id: "dieu_10_khoan_2", law_title: "LUẬT KINH DOANH BẤT ĐỘNG SẢN"
+ARTICLE_NO: Số điều (integer, ví dụ: 41) hoặc null nếu không có
+CLAUSE_NO: Số khoản (integer, ví dụ: 2) hoặc null
+POINT_LETTER: Chữ cái điểm (string, ví dụ: "c") hoặc null
+LAW_TITLE: Tên luật uppercase không dấu, ví dụ "LUATDATDAI", "LUATKINHDOANHBATDONGSAN" hoặc null
+
+NORMALIZED_QUERY: Làm sạch câu hỏi, loại bỏ lỗi chính tả, chuẩn hóa tiếng Việt.
+OPTIMIZED_QUERY: Tối ưu hóa cho tìm kiếm, thêm từ khóa liên quan nếu cần, nhưng giữ sát với normalized_query để tránh biến động.
+
+Ví dụ:
+- "Điều 9 Khoản 4 Luật Đất đai là gì?" → action: filter, article_no: 9, clause_no: 4, law_title: "LUATDATDAI"
+- "Áp dụng Điều 41 Luật Đất đai trong trường hợp chuyển nhượng?" → action: rag (vì cần áp dụng), article_no: 41, nhưng action rag
+- "Điều luật nào nói về quy trình chuyển nhượng bất động sản?" → action: rag, no specific numbers
+- "Nhận định về Khoản 2 Điều 10 Luật Kinh doanh BĐS" → action: rag, vì nhận định
 
 JSON OUTPUT:
-{{"normalized_query": "...", "query_action": "...", "point_id": null, "law_title": null, "optimized_query": null}}"""),
+{{"normalized_query": "...", "optimized_query": "...", "query_action": "...", "article_no": null, "clause_no": null, "point_letter": null, "law_title": null}}"""),
             ("user", "{query}")
         ])
         
@@ -584,6 +634,9 @@ JSON OUTPUT:
         chain = combined_prompt | model_manager.llm_route | parser
         
         result = chain.invoke({"query": original})
+        
+        # Ensure optimized_query is the same as normalized_query to avoid variability
+        result["optimized_query"] = result.get("normalized_query", original)
         
         elapsed = time.time() - start_time
         logger.info(f"✅ [NORMALIZE & ROUTE] {elapsed:.3f}s - action={result.get('query_action')}")
@@ -593,7 +646,9 @@ JSON OUTPUT:
             "normalized_query": result.get("normalized_query", original),
             "optimized_query": result.get("optimized_query", result.get("normalized_query", original)),
             "query_action": result.get("query_action", "rag"),
-            "point_id": result.get("point_id"),
+            "article_no": result.get("article_no"),
+            "clause_no": result.get("clause_no"),
+            "point_letter": result.get("point_letter"),
             "law_title": result.get("law_title"),
             "debug_info": {
                 "normalize_time": elapsed,
@@ -608,10 +663,15 @@ JSON OUTPUT:
             "normalized_query": original,
             "optimized_query": original,
             "query_action": "rag",
-            "point_id": None,
+            "article_no": None,
+            "clause_no": None,
+            "point_letter": None,
             "law_title": None,
-            "error": str(e),
-            "debug_info": {"error": str(e)}
+            "debug_info": {
+                "normalize_time": 0,
+                "action": "rag",
+                "error": str(e)
+            }
         }
 
 def filter_node(state: GraphState) -> GraphState:
@@ -620,7 +680,9 @@ def filter_node(state: GraphState) -> GraphState:
     logger.info("🔎 [FILTER NODE] Starting")
     
     docs = filter_search(
-        point_id=state.get("point_id"),
+        article_no=state.get("article_no"),
+        clause_no=state.get("clause_no"),
+        point_letter=state.get("point_letter"),
         law_title=state.get("law_title"),
         limit=10
     )
@@ -639,54 +701,18 @@ def filter_node(state: GraphState) -> GraphState:
     }
 
 def rag_node(state: GraphState) -> GraphState:
-    """Node 3b: RAG search with dual query support"""
+    """Node 3b: RAG search with single query (optimized_query set to normalized_query)"""
     start_time = time.time()
     logger.info("🔎 [RAG NODE] Starting")
     
     normalized_query = state["normalized_query"]
-    optimized_query = state.get("optimized_query", normalized_query)
-    action = state.get("query_action", "rag")
     
-    # Dual query mode if optimized differs
-    if action == "rag" and optimized_query and optimized_query != normalized_query:
-        logger.info("⚡ [RAG NODE] Dual query mode")
-        
-        try:
-            # Sequential execution to avoid deadlock when thread pool is busy
-            # This prevents submitting 4 tasks when only 4 workers available
-            logger.info("📝 [RAG NODE] Sequential dual query to prevent deadlock")
-            docs1 = rag_search(normalized_query, top_k=10)
-            docs2 = rag_search(optimized_query, top_k=10)
-            
-            # Merge and deduplicate
-            seen_ids = set()
-            merged_docs = []
-            
-            for doc in docs2:
-                doc_id = doc.get("id")
-                if doc_id not in seen_ids:
-                    merged_docs.append(doc)
-                    seen_ids.add(doc_id)
-            
-            for doc in docs1:
-                doc_id = doc.get("id")
-                if doc_id not in seen_ids:
-                    merged_docs.append(doc)
-                    seen_ids.add(doc_id)
-            
-            docs = merged_docs[:10]
-            logger.info(f"✅ [RAG NODE] Merged: {len(docs1)} + {len(docs2)} → {len(docs)} unique")
-            
-        except (TimeoutError, Exception) as e:
-            logger.error(f"❌ [RAG NODE] Dual query failed: {e}")
-            docs = []  # Fallback to empty results
-    else:
-        logger.info("📝 [RAG NODE] Single query mode")
-        try:
-            docs = rag_search(normalized_query, top_k=10)
-        except Exception as e:
-            logger.error(f"❌ [RAG NODE] Single query failed: {e}")
-            docs = []  # Fallback to empty results
+    logger.info("📝 [RAG NODE] Single query mode")
+    try:
+        docs = rag_search(normalized_query, top_k=10)
+    except Exception as e:
+        logger.error(f"❌ [RAG NODE] Single query failed: {e}")
+        docs = []  # Fallback to empty results
     
     elapsed = time.time() - start_time
     logger.info(f"✅ [RAG NODE] {elapsed:.3f}s - {len(docs)} docs")
@@ -764,14 +790,28 @@ def answer_node(state: GraphState) -> GraphState:
     
     context = "\n".join(context_parts)
     
+    # Check for fallback
+    is_fallback = any(doc.get("source") == "filter_fallback" for doc in docs)
+    fallback_note = ""
+    if is_fallback:
+        clause_note = f"khoản {state['clause_no']}" if state.get("clause_no") else ""
+        point_note = f"điểm {state['point_letter']}" if state.get("point_letter") else ""
+        missing_parts = " và ".join(filter(None, [clause_note, point_note]))
+        fallback_note = f"Lưu ý: Trong Điều {state.get('article_no', 'N/A')} của {state.get('law_title', 'luật liên quan')} không có {missing_parts}, nhưng đây là nội dung gần nhất của điều luật. "
+    
     # Generate answer
     answer_prompt = ChatPromptTemplate.from_messages([
-        ("system", """Bạn là chuyên gia pháp lý BĐS Việt Nam. Trả lời dựa trên ngữ cảnh pháp luật được cung cấp.
+    ("system", """Bạn là trợ lý pháp lý về luật BĐS Việt Nam.
 
 YÊU CẦU:
+- Chỉ dùng ngữ cảnh pháp luật được cung cấp nhưng không nói ra, trả lời như trợ lý pháp lý thân thiện.
+- Trình bày rõ ràng mạch lạc.
 - Trích dẫn chính xác Điều/Khoản
 - Giải thích rõ ràng, dễ hiểu
-- Không bịa đặt thông tin"""),
+- Kết luận rõ ràng, không dài dòng dựa trên câu hỏi và ngữ cảnh pháp luật
+- Nếu có nhiều trường hợp, phân nhóm và trình bày mạch lạc.
+- Không bịa đặt thông tin
+- Bắt đầu câu trả lời bằng thông báo fallback nếu áp dụng, sau đó cung cấp nội dung.""" + fallback_note),
         ("user", "Câu hỏi: {query}\n\nNgữ cảnh:\n{context}\n\nTrả lời:")
     ])
     
@@ -959,11 +999,15 @@ def run_query(query: str):
 def generate_answer_stream(query: str, context: str):
     """Generator for streaming LLM response with timeout"""
     answer_prompt = ChatPromptTemplate.from_messages([
-        ("system", """Bạn là chuyên gia pháp lý BĐS Việt Nam. Trả lời dựa trên ngữ cảnh pháp luật được cung cấp.
+    ("system", """Bạn là trợ lý pháp lý về luật BĐS Việt Nam.
 
 YÊU CẦU:
+- Chỉ dùng ngữ cảnh pháp luật được cung cấp nhưng không nói ra, trả lời như trợ lý pháp lý thân thiện.
+- Trình bày rõ ràng mạch lạc.
 - Trích dẫn chính xác Điều/Khoản
 - Giải thích rõ ràng, dễ hiểu
+- Kết luận rõ ràng, không dài dòng dựa trên câu hỏi và ngữ cảnh pháp luật
+- Nếu có nhiều trường hợp, phân nhóm và trình bày mạch lạc.
 - Không bịa đặt thông tin"""),
         ("user", "Câu hỏi: {query}\n\nNgữ cảnh:\n{context}\n\nTrả lời:")
     ])
@@ -1213,207 +1257,131 @@ def chatbot_interface_streaming(message: str, history: list):
         yield error_msg, "📝 *Không có tài liệu*", format_debug_info({"error": "execution", "message": str(e)})
 
 def create_gradio_app():
-    """Create enhanced Gradio interface"""
+    """Create enhanced Gradio interface with white theme"""
     
-    # Custom CSS for better styling
+    # Custom CSS for white default and scrollable sections
     custom_css = """
     .gradio-container {
-        font-family: 'Inter', sans-serif;
+        font-family: 'Arial', sans-serif;
+        background-color: #ffffff;
+        color: #000000;
     }
     .header-text {
-        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-        font-weight: 700;
+        color: #000000;
+        font-weight: bold;
     }
     .status-box {
         padding: 15px;
         border-radius: 10px;
-        border-left: 4px solid #667eea;
-        background: #f8f9fa;
+        border: 1px solid #dddddd;
+        background: #f9f9f9;
         margin: 10px 0;
     }
     .metric-card {
-        background: white;
+        background: #ffffff;
         padding: 15px;
         border-radius: 8px;
-        box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+        border: 1px solid #eeeeee;
         margin: 5px 0;
+    }
+    .gr-button {
+        background-color: #ffffff;
+        border: 1px solid #cccccc;
+        color: #333333;
+    }
+    .gr-button-primary {
+        background-color: #f0f0f0;
+        color: #000000;
+    }
+    .scrollable-output {
+        max-height: 400px;
+        overflow-y: auto;
+        border: 1px solid #dddddd;
+        padding: 10px;
+        border-radius: 5px;
+        background-color: #f9f9f9;
     }
     """
     
     with gr.Blocks(
-        title="🏢 Chatbot Pháp Luật BĐS",
-        theme=gr.themes.Soft(
-            primary_hue="indigo",
-            secondary_hue="purple",
-            neutral_hue="slate",
-        ),
+        title="Chatbot Tư Vấn Pháp Lý Bất Động Sản",
+        theme=gr.themes.Default(),  # White default
         css=custom_css
     ) as app:
         
         # Header
         gr.Markdown("""
-        <div style="text-align: center; padding: 20px;">
-            <h1 class="header-text">🏢 Chatbot Pháp Luật Bất Động Sản Việt Nam</h1>
-            <p style="font-size: 1.1em; color: #64748b;">
-                Hệ thống tư vấn pháp luật thông minh với <strong>Hybrid RAG</strong> và <strong>LangGraph</strong>
+        <div style="text-align: center; padding: 20px; background-color: #ffffff;">
+            <h1 class="header-text">🏠 Chatbot Tư Vấn Pháp Lý Bất Động Sản Việt Nam</h1>
+            <p style="font-size: 1.1em; color: #555555;">
+                Hỗ trợ tư vấn dựa trên Luật Đất Đai và Kinh Doanh BĐS với AI thông minh.
             </p>
         </div>
         """)
         
-        # Status indicator with health check
+        # Status
         with gr.Row():
             with gr.Column(scale=1):
-                def get_status_info():
-                    health = health_check()
-                    status_emoji = "✅" if health["status"] == "healthy" else "⚠️" if health["status"] == "busy" else "❌"
-                    
-                    status_text = f"""
-<div class="status-box">
-    <h3>{status_emoji} Trạng thái hệ thống: {health['status'].upper()}</h3>
-    <ul>
-        <li><strong>Qdrant:</strong> {health['checks']['qdrant']['status']} ({health['checks']['qdrant'].get('response_time', 'N/A')})</li>
-        <li><strong>Concurrency:</strong> {health['checks']['concurrency']['available_slots']}/3 slots available</li>
-        <li><strong>Thread Pool:</strong> {health['checks']['thread_pool']['active_threads']}/{config.MAX_WORKERS} active</li>
-    </ul>
-    <p style="font-size: 0.8em; color: #666;">Last check: {health['timestamp']}</p>
-</div>
-"""
-                    return status_text
-                
-                status_box = gr.Markdown(value=get_status_info())
-                
-                refresh_status_btn = gr.Button("🔄 Refresh Status", size="sm")
-                refresh_status_btn.click(
-                    fn=lambda: get_status_info(),
-                    inputs=[],
-                    outputs=[status_box]
-                )
+                # status_box = gr.Markdown(value=get_status_info())
+                refresh_status_btn = gr.Button("🔄 Refresh Status")
+                # refresh_status_btn.click(fn=get_status_info, outputs=[status_box])
         
         gr.Markdown("---")
         
-        # Main interface
+        # Main input
         with gr.Row():
-            # Left column - Input
             with gr.Column(scale=2):
-                gr.Markdown("### 💬 Đặt câu hỏi của bạn")
-                
+                gr.Markdown("### 💬 Đặt câu hỏi pháp lý về BĐS")
                 question_input = gr.Textbox(
-                    label="",
-                    placeholder="Ví dụ: Điều 41 Khoản 2 Điểm c Luật Đất đai quy định gì?",
-                    lines=4,
+                    placeholder="Ví dụ: Quy định về Điều 41 Luật Đất Đai?",
+                    lines=3,
                     show_label=False
                 )
-                
                 with gr.Row():
-                    submit_btn = gr.Button("🚀 Gửi câu hỏi", variant="primary", size="lg")
-                    clear_btn = gr.Button("🔄 Xóa", variant="secondary", size="lg")
+                    submit_btn = gr.Button("🚀 Gửi", variant="primary")
+                    clear_btn = gr.Button("🔄 Xóa")
                 
                 gr.Markdown("### 📝 Ví dụ câu hỏi")
-                
-                example_buttons = []
                 examples = [
-                    "Điều 41 Khoản 2 Điểm c Luật Đất đai quy định gì?",
-                    "Quy trình chuyển nhượng đất là gì?",
-                    "Điều kiện để được cấp giấy chứng nhận quyền sử dụng đất?",
-                    "Thời hạn sử dụng đất ở là bao lâu?",
-                    "Ai được phép chuyển nhượng quyền sử dụng đất?"
+                    "Điều 41 Khoản 2 Luật Đất Đai quy định gì?",
+                    "Quy trình chuyển nhượng bất động sản?",
+                    "Điều kiện cấp sổ đỏ?"
                 ]
-                
-                for example in examples:
-                    btn = gr.Button(f"💡 {example[:60]}...", size="sm")
-                    example_buttons.append((btn, example))
+                for ex in examples:
+                    gr.Button(ex).click(fn=lambda e=ex: e, outputs=[question_input])
             
-            # Right column - Debug info
             with gr.Column(scale=1):
-                gr.Markdown("### 🔧 Thông tin Debug")
-                debug_output = gr.Markdown(
-                    value="⏱️ *Chưa có thông tin debug*",
-                    label="Debug Info"
-                )
+                gr.Markdown("### 🔧 Debug Info")
+                debug_output = gr.Markdown("⏱️ Chưa có info")
         
         gr.Markdown("---")
         
-        # Answer section
-        with gr.Row():
-            with gr.Column():
-                gr.Markdown("### ✅ Câu trả lời (⚡ Real-time Streaming)")
-                answer_output = gr.Markdown(
-                    value="*Câu trả lời sẽ hiển thị ở đây với hiệu ứng streaming...*",
-                    label="Câu trả lời"
-                )
+        # Output - Answer in scrollable box
+        gr.Markdown("### ✅ Câu trả lời")
+        answer_output = gr.Markdown("*Chờ câu trả lời...*", elem_classes="scrollable-output")
         
-        # Documents section
-        with gr.Row():
-            with gr.Column():
-                gr.Markdown("### 📚 Tài liệu pháp lý tham khảo")
-                docs_output = gr.Markdown(
-                    value="*Các văn bản pháp luật liên quan sẽ hiển thị ở đây...*",
-                    label="Tài liệu"
-                )
+        # Docs in scrollable box
+        gr.Markdown("### 📚 Tài liệu tham khảo")
+        docs_output = gr.Markdown("*Chờ tài liệu...*", elem_classes="scrollable-output")
         
         # Footer
         gr.Markdown("""
         ---
-        ### 💡 Hướng dẫn sử dụng
-        
-        1. **Nhập câu hỏi** về pháp luật bất động sản vào ô trên
-        2. **Nhấn "Gửi câu hỏi"** hoặc Enter để bắt đầu
-        3. **Xem real-time streaming** câu trả lời và tài liệu tham khảo
-        4. **Kiểm tra Debug Info** để xem chi tiết quá trình xử lý
-        
-        #### 🎯 Các loại câu hỏi được hỗ trợ:
-        
-        | Loại | Icon | Mô tả | Ví dụ |
-        |------|------|-------|-------|
-        | **Filter** | 🎯 | Tìm kiếm theo điều khoản cụ thể | "Điều 41 Khoản 2 Luật Đất đai" |
-        | **RAG** | 🔍 | Tìm kiếm ngữ nghĩa tổng quát | "Quy trình chuyển nhượng đất" |
-        | **Hybrid** | ⚡ | Kết hợp cả hai phương pháp | "Điều 10 áp dụng như thế nào?" |
-        | **Casual** | 💬 | Trò chuyện thông thường | "Xin chào", "Cảm ơn" |
-        
-        #### 🔧 Công nghệ:
-        - **LangGraph**: Quản lý workflow phức tạp
-        - **Hybrid RAG**: Dense (BGE-M3) + Sparse (BM25) + Late Interaction (ColBERT)
-        - **Gemini 2.5 Flash**: Sinh câu trả lời với streaming
-        - **Qdrant**: Vector database
-        
-        #### 📊 Thông tin Debug:
-        - ⏱️ Thời gian xử lý từng bước
-        - 🎯 Loại xử lý được chọn
-        - 📊 Số lượng tài liệu tìm thấy
-        - 📝 Độ dài câu trả lời
-        
-        ---
-        <div style="text-align: center; color: #64748b; padding: 20px;">
-            <p>Phát triển bởi <strong>BDS Legal AI Team</strong> | Version 2.0 Production</p>
-            <p>⚡ Powered by Gemini 2.5 Flash + LangGraph + Qdrant</p>
+        <div style="text-align: center; color: #555555; padding: 20px;">
+            Phát triển bởi BDS Legal AI | Version 2.0
         </div>
         """)
         
-        # Event handlers
-        def set_example(example_text):
-            return example_text
-        
-        for btn, example_text in example_buttons:
-            btn.click(
-                fn=lambda ex=example_text: ex,
-                inputs=[],
-                outputs=[question_input]
-            )
-        
+        # Events (giữ nguyên như cũ)
         submit_btn.click(
             fn=chatbot_interface_streaming,
             inputs=[question_input, gr.State([])],
             outputs=[answer_output, docs_output, debug_output]
         )
-        
         clear_btn.click(
-            fn=lambda: ("", "*Câu trả lời sẽ hiển thị ở đây...*", "*Tài liệu sẽ hiển thị ở đây...*", "⏱️ *Chưa có thông tin debug*"),
-            inputs=[],
+            fn=lambda: ("", "*Chờ câu trả lời...*", "*Chờ tài liệu...*", "⏱️ Chưa có info"),
             outputs=[question_input, answer_output, docs_output, debug_output]
         )
-        
         question_input.submit(
             fn=chatbot_interface_streaming,
             inputs=[question_input, gr.State([])],
